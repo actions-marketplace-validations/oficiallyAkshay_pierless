@@ -224,9 +224,6 @@ case "$1" in
       WorkingDirectory)
         grep -A1 "<key>WorkingDirectory</key>" "$plist" | tail -n1 | sed -e "s/^[[:space:]]*<string>//" -e "s/<\/string>[[:space:]]*$//"
         ;;
-      EnvironmentVariables.ACTIONS_RUNNER_HOOK_JOB_STARTED)
-        grep -A1 "<key>ACTIONS_RUNNER_HOOK_JOB_STARTED</key>" "$plist" | tail -n1 | sed -e "s/^[[:space:]]*<string>//" -e "s/<\/string>[[:space:]]*$//"
-        ;;
       *) exit 1 ;;
     esac
     exit 0
@@ -296,6 +293,12 @@ assert_contains "$launchctl_calls_a_content" "bootstrap" "fresh install: launchc
 config_calls_a_content="$(cat "$config_calls_a")"
 assert_contains "$config_calls_a_content" "--unattended" "fresh install: config.sh called with --unattended"
 assert_contains "$config_calls_a_content" "gh-fake-registration-token" "fresh install: config.sh received the registration token"
+if [ -e "$runner_dir_a/actions-runner-osx-arm64-1.2.3-fixture.tar.gz" ]; then
+  fail "fresh install: the runner archive is deleted after a good unpack"
+else
+  pass "fresh install: the runner archive is deleted after a good unpack"
+fi
+assert_contains "$INSTALL_STDOUT" "removed actions-runner-osx-arm64-1.2.3-fixture.tar.gz" "fresh install: log names the deleted archive"
 
 # --- version-change path: bootout only when the installed plist's
 # WorkingDirectory matches this run's --runner-dir ---
@@ -379,6 +382,149 @@ assert_contains "$INSTALL_STDOUT" "already extracted" "idempotent second run: sk
 assert_contains "$INSTALL_STDOUT" "already exists — skipping registration" "idempotent second run: skips registration"
 assert_not_contains "$INSTALL_STDOUT" "should not be called" "idempotent second run: neither curl nor gh was invoked"
 
+# --- rerun: waits for launchd to drop the old job before starting it ---
+# This fake launchctl keeps listing the label for two more print calls
+# after bootout, and a bootstrap in that window fails like macOS does
+# ("Bootstrap failed: 5"). The rerun passes only because the installer
+# waits for the label to go before it starts the service.
+stub_bin launchctl '
+state_file="${LAUNCHCTL_STATE_FILE}"
+linger_file="${LAUNCHCTL_STATE_FILE}.linger"
+echo "launchctl $1" >> "${LAUNCHCTL_CALLS_LOG:-/dev/null}"
+case "$1" in
+  print)
+    if [ -f "$linger_file" ]; then
+      left="$(cat "$linger_file")"
+      if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) > "$linger_file"
+        echo "state = not running"
+        exit 0
+      fi
+      rm -f "$linger_file"
+    fi
+    if [ -f "$state_file" ]; then
+      echo "pid = 4242"
+      echo "state = running"
+      exit 0
+    fi
+    exit 1
+    ;;
+  bootout) rm -f "$state_file"; echo 2 > "$linger_file"; exit 0 ;;
+  bootstrap)
+    if [ -f "$linger_file" ]; then
+      echo "Bootstrap failed: 5: Input/output error" >&2
+      exit 5
+    fi
+    touch "$state_file"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+'
+stub_bin sleep 'exit 0'
+stub_bin gh 'exit 1'
+stub_plutil_fixture
+rerun_calls="$(new_tmpdir)/launchctl-calls.log"; : > "$rerun_calls"
+run_install_real HOME="$home_a" LAUNCHCTL_CALLS_LOG="$rerun_calls" LAUNCHCTL_STATE_FILE="$launchctl_state_a" \
+  PIERLESS_UNLOAD_WAIT=10 \
+  PIERLESS_TEST_RUNNER_VERSION="1.2.3-fixture" PIERLESS_TEST_RUNNER_SHA256="$FIXTURE_SHA256" \
+  PIERLESS_TEST_SKIP_PLATFORM_CHECK=1 \
+  -- --repo owner/repo --runner-dir "$runner_dir_a"
+unstub_bin sleep
+assert_exit 0 "$INSTALL_EXIT" "rerun with a slow unload: exits 0"
+assert_not_contains "$INSTALL_STDOUT" "Bootstrap failed" "rerun with a slow unload: bootstrap never runs while the old job is listed"
+assert_contains "$INSTALL_STDOUT" "pierless.runner unloaded after 2s" "rerun with a slow unload: logs the wait"
+rerun_seq="$(tr '\n' ' ' < "$rerun_calls")"
+assert_contains "$rerun_seq" "launchctl bootout launchctl print launchctl print launchctl print launchctl bootstrap " "rerun with a slow unload: bootout, wait, then bootstrap"
+
+# --- rerun: the old job never goes -> starts anyway after the limit ---
+stub_bin launchctl '
+case "$1" in
+  print) echo "state = running"; exit 0 ;;
+  *) echo "launchctl $1" >> "${LAUNCHCTL_CALLS_LOG:-/dev/null}"; exit 0 ;;
+esac
+'
+stub_bin sleep 'exit 0'
+run_install_real HOME="$home_a" PIERLESS_UNLOAD_WAIT=3 \
+  PIERLESS_TEST_RUNNER_VERSION="1.2.3-fixture" PIERLESS_TEST_RUNNER_SHA256="$FIXTURE_SHA256" \
+  PIERLESS_TEST_SKIP_PLATFORM_CHECK=1 \
+  -- --repo owner/repo --runner-dir "$runner_dir_a"
+unstub_bin sleep
+assert_contains "$INSTALL_STDOUT" "pierless.runner still listed 3s after bootout — starting it anyway" "rerun with a stuck unload: waits only up to the limit"
+
+# --- rerun: .runner exists but GitHub no longer lists the runner ---
+# GitHub removes a runner that is offline for 14 days; .runner stays here.
+stub_tar_fixture
+stub_launchctl_stateful
+stub_plutil_fixture
+stub_bin gh '
+case "$1" in
+  auth) exit 0 ;;
+  api)
+    for a in "$@"; do
+      case "$a" in
+        *registration-token*) echo "gh-fake-registration-token"; exit 0 ;;
+      esac
+    done
+    printf "%s\n" ${GH_LISTED_NAMES:-}
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+'
+home_r="$(new_tmpdir)"
+runner_dir_r="$home_r/runner"
+mkdir -p "$runner_dir_r/bin"
+: > "$runner_dir_r/bin/Runner.Listener"
+chmod +x "$runner_dir_r/bin/Runner.Listener"
+printf '6.0.0-fixture' > "$runner_dir_r/.runner-version"
+printf '{\n  "agentName": "dropped-mac",\n  "gitHubUrl": "https://github.com/owner/repo"\n}\n' > "$runner_dir_r/.runner"
+: > "$runner_dir_r/.credentials"
+cat > "$runner_dir_r/config.sh" <<'CONFIGEOF'
+#!/usr/bin/env bash
+echo "config.sh args: $*" >> "${CONFIG_CALLS_LOG:-/dev/null}"
+[ -f "$(dirname "$0")/.runner" ] && { echo "Cannot configure the runner because it is already configured." >&2; exit 1; }
+printf "{\"agentName\": \"dropped-mac\"}" > "$(dirname "$0")/.runner"
+exit 0
+CONFIGEOF
+chmod +x "$runner_dir_r/config.sh"
+config_calls_r="$(new_tmpdir)/config-calls.log"; : > "$config_calls_r"
+run_install_real HOME="$home_r" CONFIG_CALLS_LOG="$config_calls_r" LAUNCHCTL_STATE_FILE="$(new_tmpdir)/launchctl-state" \
+  GH_LISTED_NAMES="other-mac" \
+  PIERLESS_TEST_RUNNER_VERSION="6.0.0-fixture" PIERLESS_TEST_RUNNER_SHA256="$FIXTURE_SHA256" \
+  PIERLESS_TEST_SKIP_PLATFORM_CHECK=1 \
+  -- --repo owner/repo --runner-dir "$runner_dir_r"
+assert_exit 0 "$INSTALL_EXIT" "dropped runner: rerun exits 0"
+assert_contains "$INSTALL_STDOUT" "names dropped-mac, which GitHub does not list for owner/repo — removing it and registering again" "dropped runner: log says why it registers again"
+assert_contains "$(cat "$config_calls_r")" "--token gh-fake-registration-token" "dropped runner: config.sh ran with a new token"
+if [ -e "$runner_dir_r/.credentials" ]; then
+  fail "dropped runner: the old credentials are removed"
+else
+  pass "dropped runner: the old credentials are removed"
+fi
+
+# listed runner: no new registration
+: > "$config_calls_r"
+run_install_real HOME="$home_r" CONFIG_CALLS_LOG="$config_calls_r" LAUNCHCTL_STATE_FILE="$(new_tmpdir)/launchctl-state" \
+  GH_LISTED_NAMES="other-mac dropped-mac" \
+  PIERLESS_TEST_RUNNER_VERSION="6.0.0-fixture" PIERLESS_TEST_RUNNER_SHA256="$FIXTURE_SHA256" \
+  PIERLESS_TEST_SKIP_PLATFORM_CHECK=1 \
+  -- --repo owner/repo --runner-dir "$runner_dir_r"
+assert_exit 0 "$INSTALL_EXIT" "listed runner: rerun exits 0"
+assert_contains "$INSTALL_STDOUT" "already exists — skipping registration" "listed runner: skips registration"
+assert_eq "" "$(cat "$config_calls_r")" "listed runner: config.sh is not run"
+
+# dry run of a dropped runner plans the new registration, changes nothing
+run_install_real HOME="$home_r" GH_LISTED_NAMES="other-mac" \
+  PIERLESS_TEST_RUNNER_VERSION="6.0.0-fixture" \
+  -- --repo owner/repo --runner-dir "$runner_dir_r" --dry-run
+assert_contains "$INSTALL_STDOUT" "would remove .runner and register again" "dropped runner dry run: plans the new registration"
+if [ -f "$runner_dir_r/.runner" ]; then
+  pass "dropped runner dry run: .runner is kept"
+else
+  fail "dropped runner dry run: .runner is kept"
+fi
+
 # --- unauthenticated gh refuses registration (after a fresh extraction) ---
 stub_curl_fixture
 stub_tar_fixture
@@ -419,6 +565,9 @@ chmod +x "$runner_dir_e/bin/Runner.Listener"
 printf '4.0.0-fixture' > "$runner_dir_e/.runner-version"
 printf '{"gitHubUrl": "https://github.com/owner/repo"}' > "$runner_dir_e/.runner"
 printf 'MY_CUSTOM_VAR=hello\nPIERLESS_ALLOWED_JOB=stale-job\n' > "$runner_dir_e/.env"
+# An older install left the gate settings in the plist too.
+mkdir -p "$home_e/Library/LaunchAgents"
+printf '<key>ACTIONS_RUNNER_HOOK_JOB_STARTED</key>\n<string>/old/hook</string>\n<key>PIERLESS_ALLOWED_JOB</key>\n' > "$home_e/Library/LaunchAgents/pierless.runner.plist"
 launchctl_state_e="$(new_tmpdir)/launchctl-state"
 run_install_real HOME="$home_e" LAUNCHCTL_STATE_FILE="$launchctl_state_e" \
   PIERLESS_TEST_RUNNER_VERSION="4.0.0-fixture" PIERLESS_TEST_RUNNER_SHA256="$FIXTURE_SHA256" \
@@ -429,6 +578,10 @@ env_e_content="$(cat "$runner_dir_e/.env" 2>/dev/null || true)"
 assert_contains "$env_e_content" "MY_CUSTOM_VAR=hello" ".env replacement: unrelated line preserved"
 assert_contains "$env_e_content" "PIERLESS_ALLOWED_JOB=deploy" ".env replacement: pierless-managed key updated to the new value"
 assert_not_contains "$env_e_content" "stale-job" ".env replacement: stale pierless-managed value removed"
+assert_contains "$env_e_content" "ACTIONS_RUNNER_HOOK_JOB_STARTED=$runner_dir_e/hooks/job-started-gate.sh" "rerun: .env names the hook"
+plist_e_content="$(cat "$home_e/Library/LaunchAgents/pierless.runner.plist" 2>/dev/null || true)"
+assert_not_contains "$plist_e_content" "ACTIONS_RUNNER_HOOK_JOB_STARTED" "rerun: the plist no longer carries the gate hook"
+assert_not_contains "$plist_e_content" "<key>PIERLESS_ALLOWED_" "rerun: the plist no longer carries the gate settings"
 
 
 # --- dry-run: --name/--labels/--workflow/--branch/--job/--path are parsed ---
@@ -497,13 +650,19 @@ assert_contains "$arm_dryrun_out" "dry run complete — nothing created under" "
 assert_not_contains "$arm_dryrun_out" "would be refused" "arm64 dry-run: never claims this host would be refused"
 
 # --- dry-run: already-extracted and already-registered plan lines ---
-stub_gh_ok
+stub_bin gh '
+case "$1" in
+  auth) exit 0 ;;
+  api) echo "listed-mac"; exit 0 ;;
+  *) exit 1 ;;
+esac
+'
 already_dir="$(new_tmpdir)/runner"
 mkdir -p "$already_dir/bin"
 : > "$already_dir/bin/Runner.Listener"
 chmod +x "$already_dir/bin/Runner.Listener"
 printf '9.9.9-already' > "$already_dir/.runner-version"
-printf '{"gitHubUrl": "https://github.com/owner/repo"}' > "$already_dir/.runner"
+printf '{"agentName": "listed-mac", "gitHubUrl": "https://github.com/owner/repo"}' > "$already_dir/.runner"
 out="$(mktemp)"; err="$(mktemp)"
 PIERLESS_TEST_RUNNER_VERSION="9.9.9-already" \
   bash "$INSTALLER" --repo owner/repo --runner-dir "$already_dir" --dry-run >"$out" 2>"$err"
@@ -549,6 +708,7 @@ assert_contains "$INSTALL_STDOUT" "does not show state = running" "verify catche
 nogate_dir="$(new_tmpdir)/no-gate-copy/bin"
 mkdir -p "$nogate_dir"
 cp "$INSTALLER" "$nogate_dir/install-runner.sh"
+cp "$(dirname "$INSTALLER")/defaults.sh" "$nogate_dir/defaults.sh"
 chmod +x "$nogate_dir/install-runner.sh"
 out="$(mktemp)"; err="$(mktemp)"
 bash "$nogate_dir/install-runner.sh" --repo owner/repo --dry-run >"$out" 2>"$err"
@@ -561,38 +721,6 @@ else
   pass "gate script missing: exits non-zero"
 fi
 assert_contains "$nogate_err" "expected gate script at" "gate script missing: clear line naming the problem"
-
-# --- verify: plist ACTIONS_RUNNER_HOOK_JOB_STARTED doesn't match HOOK_DEST ---
-stub_curl_fixture
-stub_tar_fixture
-stub_gh_registration_ok
-stub_launchctl_stateful
-stub_bin plutil '
-case "$1" in
-  -extract)
-    case "$2" in
-      EnvironmentVariables.ACTIONS_RUNNER_HOOK_JOB_STARTED) printf "%s" "/some/wrong/hook/path" ;;
-      *) : ;;
-    esac
-    exit 0
-    ;;
-  *) exit 0 ;;
-esac
-'
-home_g="$(new_tmpdir)"
-runner_dir_g="$home_g/runner"
-launchctl_state_g="$(new_tmpdir)/launchctl-state"
-run_install_real HOME="$home_g" LAUNCHCTL_STATE_FILE="$launchctl_state_g" \
-  PIERLESS_TEST_RUNNER_VERSION="6.0.0-fixture" PIERLESS_TEST_RUNNER_SHA256="$FIXTURE_SHA256" \
-  PIERLESS_TEST_SKIP_PLATFORM_CHECK=1 \
-  -- --repo owner/repo --runner-dir "$runner_dir_g"
-if [ "$INSTALL_EXIT" -eq 0 ]; then
-  fail "verify catches hook path mismatch: exits non-zero (got 0)"
-else
-  pass "verify catches hook path mismatch: exits non-zero"
-fi
-assert_contains "$INSTALL_STDOUT" "verify FAILED" "verify catches hook path mismatch: names the failure"
-assert_contains "$INSTALL_STDOUT" "plist ACTIONS_RUNNER_HOOK_JOB_STARTED is '/some/wrong/hook/path'" "verify catches hook path mismatch: names the specific check"
 
 # --- verify: installed hook sha256 does not match the repo's gate script ---
 # cp is overridden ONLY for the hook-copy destination (everything else

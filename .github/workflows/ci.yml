@@ -1,11 +1,14 @@
-# .github/workflows/ci.yml — three jobs in parallel behind one gate; see
+# .github/workflows/ci.yml — four jobs in parallel behind one gate; see
 # CONTRIBUTING.md's "What CI runs" table. `checks` runs the pre-commit
 # hooks a contributor's commit runs, from the same .pre-commit-config.yaml
-# (shellcheck, markdown lint, zizmor), then verifies every `uses:` is
-# pinned, then gitleaks over the whole history, then actionlint. `tests`
-# runs the suite on Linux and macOS, and the
-# macOS leg alone lints the rendered launchd plist. `coverage` traces the
-# same suite and pushes the badge on a merge to main. `ci` is the only
+# (markdown lint; shellcheck and zizmor run in repo-checks.yml), then
+# verifies every `uses:` is pinned, then gitleaks over the whole history.
+# repo-checks.yml carries zizmor, actionlint, Spillproof, osv-scanner,
+# lychee, jscpd and shellcheck, in a `repo-checks` job of its own. `tests`
+# runs the suite on macOS and lints the rendered launchd plist.
+# `coverage` is the Linux run of the same suite, traced, and pushes the
+# badge on a merge to main. `readme` runs readmerlin over the README and
+# the docs. `ci` is the only
 # context branch protection asks for. Every action is pinned by full
 # commit SHA. Coverage is computed locally by
 # scripts/ci/coverage-check.py — no Codecov, no upload, no external token.
@@ -28,8 +31,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ACTIONLINT_VERSION: "1.7.12"
-  ACTIONLINT_SHA256_LINUX_AMD64: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
   # The same gitleaks release the pre-commit hook pins.
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256_LINUX_X64: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
@@ -55,9 +56,11 @@ jobs:
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: The hooks a contributor's commit runs
         env:
-          # That hook reads the staged diff, and nothing is staged in a
-          # checkout — the history is scanned separately.
-          SKIP: gitleaks
+          # gitleaks reads the staged diff, and nothing is staged in a
+          # checkout — the history is scanned separately. shellcheck and
+          # zizmor run in repo-checks.yml, so no tool runs twice on a pull
+          # request.
+          SKIP: gitleaks,shellcheck,zizmor
         # pipx ships on the runner image, so pre-commit needs no setup
         # action; its version is pinned above like every other tool.
         run: pipx run --spec "pre-commit==${PRE_COMMIT_VERSION}" pre-commit run --all-files --show-diff-on-failure
@@ -67,7 +70,7 @@ jobs:
       # hand-edited or stale one. fix: "false" only checks; it never rewrites
       # a workflow file or pushes a commit.
       - name: verify actions are pinned
-        uses: suzuki-shunsuke/pinact-action@896d595f299e71d65b9d28349d6956abe144390a # v3.0.0
+        uses: suzuki-shunsuke/pinact-action@b1a1f46bb10f2908950d95f626ca8cc109e2cf7d # v3.1.0
         with:
           fix: "false"
           verify: "true"
@@ -82,55 +85,41 @@ jobs:
           chmod +x gitleaks
       - name: No secret anywhere in the history
         run: ./gitleaks git --no-banner --redact .
-      - name: Download pinned actionlint
-        run: |
-          set -euo pipefail
-          asset="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          url="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${asset}"
-          curl -fsSL -o "${asset}" "${url}"
-          echo "${ACTIONLINT_SHA256_LINUX_AMD64}  ${asset}" | sha256sum -c -
-          tar -xzf "${asset}" actionlint
-          chmod +x actionlint
-      - name: actionlint every workflow file
-        run: |
-          set -euo pipefail
-          # action.yml is a composite-action definition, not a workflow
-          # file — actionlint has no standalone schema for it and
-          # misparses it as a malformed workflow if handed the path
-          # directly. See Makefile's lint target for the same note.
-          ./actionlint .github/workflows/*.yml
 
+  # macOS only: the coverage job below runs the same suite on Linux, and
+  # a failing test fails it, so a second Linux run would only spend
+  # runner minutes (tests/workflow.test.sh holds this).
   tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # tests/examples.test.sh compares the README and example pins
+          # with the newest release tag, which needs the tags.
+          fetch-depth: 0
           persist-credentials: false
-      - run: bash tests/run.sh
+      # The suite runs on the bash a Mac ships, 3.2 (no associative
+      # arrays), not a newer one the runner image adds to PATH.
+      - name: Put the system bash first on PATH
+        run: echo "/bin" >> "$GITHUB_PATH"
+      - name: Tests, on bash 3.2
+        run: |
+          bash --version | head -n 1 | grep -F 'version 3.2'
+          bash tests/run.sh
       - name: Render and lint the launchd template
         # plutil is macOS-only, and so is everything the plist drives.
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           sed \
             -e "s|@@LABEL@@|pierless.runner|g" \
             -e "s|@@RUNNER_DIR@@|/tmp/pierless-runner|g" \
-            -e "s|@@HOOK@@|/tmp/pierless-runner/hooks/job-started-gate.sh|g" \
-            -e "s|@@ALLOWED_WORKFLOW_REF@@|owner/repo/.github/workflows/deploy.yml@refs/heads/main|g" \
-            -e "s|@@ALLOWED_REPOSITORY@@|owner/repo|g" \
-            -e "s|@@ALLOWED_REF@@|refs/heads/main|g" \
-            -e "s|@@ALLOWED_JOB@@|deploy|g" \
             -e "s|@@LOG@@|/tmp/pierless-runner/runner.log|g" \
             -e "s|@@PATH@@|/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin|g" \
             -e "s|@@HOME@@|/tmp|g" \
-            templates/launchd.plist.tmpl > /tmp/rendered.plist
+            templates/launchd.plist.txt > /tmp/rendered.plist
           plutil -lint /tmp/rendered.plist
 
   coverage:
@@ -187,7 +176,6 @@ jobs:
           t = d["total"]
           print(t, "green" if t >= 90 else ("yellow" if t >= 75 else "red"))
           ')"
-          python3 scripts/ci/badge.py coverage "${total}%" "$color" > coverage.svg
           python3 -c "
           import json
           json.dump({'schemaVersion': 1, 'label': 'coverage', 'message': '${total}%', 'color': '${color}'},
@@ -195,10 +183,10 @@ jobs:
           "
           work="$(mktemp -d)"
           mkdir -p "$work/new"
-          cp coverage.svg coverage.json "$work/new"
+          cp coverage.json "$work/new"
           cd "$work"
           git init -q -b coverage
-          git config user.email "actions@github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
           # This branch exists only for the coverage badge — no other job
           # or workflow writes here, unlike the clone/view ledger branch
@@ -212,8 +200,8 @@ jobs:
                fetch -q --depth 1 "https://github.com/${REPO}.git" coverage 2>/dev/null; then
             git checkout -q FETCH_HEAD -- . || true
           fi
-          cp new/coverage.svg new/coverage.json .
-          git add -A coverage.svg coverage.json
+          cp new/coverage.json .
+          git add -A coverage.json
           git commit -q -m "coverage badge: ${total}%"
           # Same header-injection shape actions/checkout uses so the
           # token never appears in the remote URL or in any log line. The
@@ -223,6 +211,25 @@ jobs:
           git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
             push --force "https://github.com/${REPO}.git" HEAD:coverage
 
+  # readmerlin over the README and every docs page, inside the gate so a
+  # red README check blocks the merge. readme-check.yml keeps only the
+  # weekly run, which catches a link that broke with no push here.
+  readme:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oficiallyAkshay/readmerlin@df3c48aac7de0d30b21a0617e850c884731052b1 # v1.1.0
+        with:
+          # Every count badge is a shell command in readmerlin.json; without
+          # this the check reads their output but never runs them, so a
+          # badge could drift from the code it claims to count.
+          exec: "true"
+
   # The single context branch protection requires. Every check above feeds
   # it, so the ruleset never has to be edited again when a job is added —
   # only this job's `needs:` (tests/workflow.test.sh fails if one is
@@ -230,7 +237,7 @@ jobs:
   # reach the gate at all; without it the gate would be skipped too, and a
   # skipped required check reads as green to GitHub.
   ci:
-    needs: [checks, tests, coverage]
+    needs: [checks, tests, coverage, readme]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

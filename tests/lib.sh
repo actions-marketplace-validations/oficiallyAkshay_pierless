@@ -107,16 +107,26 @@ stub_bin() {
   fi
   printf '#!/usr/bin/env bash\n%s\n' "$body" > "$PIERLESS_TEST_STUB_DIR/$name"
   chmod +x "$PIERLESS_TEST_STUB_DIR/$name"
+  hash -r
 }
 
-# require_script PATH — prints a skip note and exits 0 (whole file skipped)
-# when the sibling script under test is not yet on disk. Keeps the test
-# file itself always runnable and always syntax-checked.
+# unstub_bin NAME — removes the stub NAME, so the real command is back on
+# PATH. A test that stubs a command every later test also runs (sleep)
+# calls this before it ends: a stub left behind makes the file's result
+# depend on the order of its tests.
+unstub_bin() {
+  [ -n "$PIERLESS_TEST_STUB_DIR" ] && rm -f "$PIERLESS_TEST_STUB_DIR/$1"
+  hash -r
+}
+
+# require_script PATH — fails the whole file (exit 1) when the script
+# under test is missing: a deleted script must turn the run red, never
+# pass as a skip.
 require_script() {
   local path="$1"
   if [ ! -e "$path" ]; then
-    echo "SKIP - $path not present yet (not yet runnable)"
-    exit 0
+    echo "not ok - $path is missing"
+    exit 1
   fi
 }
 

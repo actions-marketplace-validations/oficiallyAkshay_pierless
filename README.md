@@ -2,7 +2,7 @@
 
 <p align="center"><b>Merge to main. Your Mac is running it seconds later.</b></p>
 
-<p align="center"><img alt="Merge it. Pierless takes it from there: it deploys instantly, fixes stuck deploys and dropped daemons on its own, reinstalls only what changed, and stays quiet unless something is red. No pier, no port: it drops anchor itself" src="assets/readme/hero.svg" width="900"></p>
+<p align="center"><img alt="Merge it. Pierless takes it from there: it deploys instantly, fixes stuck deploys on its own, reinstalls only what changed, and stays quiet unless something is red. No pier, no port: it drops anchor itself" src="assets/readme/hero.svg" width="900"></p>
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/license-MIT-2f6f4e?logo=opensourceinitiative&logoColor=white"></a>
@@ -28,7 +28,8 @@ pierless turns a GitHub self-hosted runner into a deploy-only agent for one Mac:
 
 - 🚀 **Deploys in seconds.** Merge to main, and your Mac is running it before you have switched tabs.
 - 🖥️ **Built for your Mac.** One box, registered once, kept on the workflow and branch you named.
-- 🩹 **Heals itself.** A stranded branch or a dropped daemon is put right on the next run, no page needed.
+- 🩹 **Heals itself.** A stranded branch, or a deploy that stopped between the pull and its hooks, is put right on the next run, no page needed. A daemon is reloaded only when its definition file changed; one that was switched off by hand stays off.
+- 🔁 **Restarts only what changed, and proves it.** A job file names which launchd job runs which code: a merge restarts or drains only those jobs, checks each one runs the new commit, and can undo to the last good commit ([guide](docs/jobs.md); tested by `tests/apply.test.sh`).
 - 🔒 **Nothing listens.** No inbound port, no tunnel, no secret to rotate.
 - ✅ **Claims are proven.** Inbound ports, secrets to rotate and runtime tools are checked by a test on every run, not typed by hand.
 
@@ -37,8 +38,9 @@ pierless turns a GitHub self-hosted runner into a deploy-only agent for one Mac:
 Use it when:
 
 - Your Mac already runs a GitHub Actions self-hosted runner for a private repo.
+- The Mac stays signed in to its user account. The runner is a LaunchAgent: it starts when that user logs in, not when the Mac boots. On a Mac with no one at it, turn on automatic login (System Settings, Users & Groups) so a restart brings the runner back.
 - You want a merge to reach it in seconds, without opening a port or keeping a deploy key.
-- A stuck deploy or a dropped daemon should heal itself, not page you.
+- A stuck deploy should heal itself, not page you.
 
 Look elsewhere when:
 
@@ -46,7 +48,7 @@ Look elsewhere when:
 - You deploy containers across a fleet of servers: [basecamp/kamal](https://github.com/basecamp/kamal) fits that shape.
 - You want the runner and the gate built for you, with nothing to script: pierless is the script.
 
-Install it by cloning this repo onto the Mac and running its install command, which registers the runner and puts the gate outside every checkout so no branch can edit it. Add `oficiallyAkshay/pierless@v1` to your own deploy workflow next; every option is documented in `examples/deploy.yml`.
+Install it by cloning this repo onto the Mac and running its install command, which registers the runner and puts the gate outside every checkout so no branch can edit it. Run `bin/pierless dry-run` first to preview the install: it changes nothing and prints each step. Add `oficiallyAkshay/pierless@9273c2c1f09e80db0aa6836d31706dd6366954c3 # v1.0.13` to your own deploy workflow next; every option is documented in `action.yml`, and `examples/deploy.yml` shows the common ones. The full commit pins the code your Mac runs, so a moved tag changes nothing. Turn on Dependabot for GitHub Actions in your own repository (a `github-actions` entry in `.github/dependabot.yml`), and each new pierless release reaches you as a pull request to review.
 
 ## How it compares
 
@@ -57,19 +59,26 @@ Install it by cloning this repo onto the Mac and running its install command, wh
 | Container runtime | None | Docker | None |
 | Inbound port | None | SSH | None |
 | Self-heal | ✅ | ❌ | ❌ |
+| Restarts only the jobs a merge changed ([test](tests/apply.test.sh)) | ✅ | ❌ | ❌ |
 
 ## Security and limits
 
-The installer needs `gh` signed in once. It mints a runner registration token, used immediately and never written to disk. The deploy step uses only `GITHUB_TOKEN`. It already has one, granted to its own run.
+The installer needs `gh` signed in once. It mints a runner registration token, used immediately and never written to disk. The deploy step gets no token from the workflow: its `git` and `gh` calls use the sign-ins of the runner's user on the Mac.
 
 - ❌ opens an inbound port
-- ❌ calls out before the gate decides whether a job may run
+- ❌ makes a network call from the gate
 - ❌ force-resets a diverged checkout
 - ❌ overwrites uncommitted edits it has not just stashed
 - ❌ writes the runner's registration token to disk
 - ❌ sends telemetry
 
-By default a failed deploy runs nothing. `on_failure` names the alert, `on_recovery` the all-clear. By default finished worktrees are pruned; `prune_worktrees: false` keeps them. By default dependencies reinstall only where a manifest changed; `install: none` turns that off.
+One limit remains: the runner downloads the `uses:` actions of a job into `_work/_actions` before the gate refuses it, so a refused job can leave downloaded files on disk as the runner's user. Only code that can reach the runner's job queue can trigger this, nothing from the download runs, and the files stay in `_work`.
+
+The "secrets to rotate: 0" badge covers the action, which asks its caller for no secret. This repository's own workflows use one more secret, listed below. The claims test checks that line against every workflow file.
+
+Repo-only secrets: `TRAFFIC_TOKEN` (clonometer.yml, a fine-grained token for the clone and view counts; it needs Contents write on this repository)
+
+By default a failed deploy runs nothing. `on_failure` names the alert, `on_recovery` the all-clear. A cancelled or timed-out deploy also runs `on_failure`, and the example job ends a hung deploy after 30 minutes. By default finished worktrees are pruned; `prune_worktrees: false` keeps them. By default dependencies reinstall only where a manifest changed; `install: none` turns that off.
 
 ## Badges
 

@@ -10,6 +10,12 @@
 #   inbound ports     nothing shipped opens a listening socket
 #   secrets to rotate the registration token never reaches disk, and no
 #                     long-lived secret is declared anywhere
+#   gate network      the gate runs no command but bash itself, so it can
+#                     make no network call
+#
+# The apply step (bin/jobs.sh) is shipped code like the rest of bin/: each
+# claim above is shown to read it, and to fail when it adds a tool or a
+# listener.
 #
 # The fixtures under "scanner" are the constructs that actually fooled an
 # earlier version of the scanner while it was being written against the
@@ -81,6 +87,8 @@ assert_contains "$(json_field "$real/facts.json" scanned)" "deploy.sh" \
   "facts: deploy.sh was scanned"
 assert_contains "$(json_field "$real/facts.json" scanned)" "job-started-gate.sh" \
   "facts: the gate was scanned"
+assert_contains "$(json_field "$real/facts.json" scanned)" "jobs.sh" \
+  "facts: the apply step (jobs.sh) was scanned"
 
 # --- The badges the README reads -------------------------------------------
 assert_eq 0 "$(exists "$real/badges/runtime-tools.json")" "badge: runtime-tools.json written"
@@ -183,6 +191,21 @@ assert_exit 1 "$CLAIMS_EXIT" "scanner: an unused allowlist entry fails the claim
 assert_contains "$CLAIMS_STDERR" "zulu is on" "scanner: names the stale entry"
 assert_contains "$CLAIMS_STDERR" "a stale claim" "scanner: says why an unused entry matters"
 
+# A function a sourced sibling in bin/ defines is not a tool either.
+mkdir -p "$fix/shared"
+cat > "$fix/shared/lib.sh" <<'SHARED'
+#!/usr/bin/env bash
+shared_wait() { printf '%s\n' "$1"; }
+SHARED
+cat > "$fix/shared/main.sh" <<'MAIN'
+#!/usr/bin/env bash
+. ./lib.sh
+shared_wait now
+MAIN
+printf 'bash  # base\nenv   # base\n' > "$fix/shared-list.txt"
+run_claims --claim tools --repo-root "$REPO_ROOT" --bin-dir "$fix/shared" --allowlist "$fix/shared-list.txt"
+assert_exit 0 "$CLAIMS_EXIT" "scanner: a call to a function defined in another bin/ file is not a tool"
+
 # A word it cannot place is reported, never skipped.
 mkdir -p "$fix/odd"
 cat > "$fix/odd/odd.sh" <<'ODD'
@@ -234,7 +257,8 @@ sec="$(new_tmpdir)"
 mkdir -p "$sec/bin" "$sec/.github/workflows"
 cp "$REPO_ROOT/bin/install-runner.sh" "$REPO_ROOT/bin/uninstall-runner.sh" "$sec/bin/"
 cp "$REPO_ROOT/action.yml" "$sec/action.yml"
-cp "$REPO_ROOT/.github/workflows/ci.yml" "$sec/.github/workflows/ci.yml"
+cp "$REPO_ROOT/README.md" "$sec/README.md"
+cp "$REPO_ROOT"/.github/workflows/*.yml "$sec/.github/workflows/"
 run_claims --claim secrets --repo-root "$sec"
 assert_exit 0 "$CLAIMS_EXIT" "secrets: a copy of the real tree passes"
 
@@ -263,15 +287,66 @@ cp "$REPO_ROOT/action.yml" "$sec/action.yml"
 
 printf '%s\n' '          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}' >> "$sec/.github/workflows/ci.yml"
 run_claims --claim secrets --repo-root "$sec"
-assert_exit 1 "$CLAIMS_EXIT" "secrets: a workflow secret other than the two allowed ones fails the claim"
+assert_exit 1 "$CLAIMS_EXIT" "secrets: a ci.yml secret not on the README's repo-only line fails the claim"
+assert_contains "$CLAIMS_STDERR" "ci.yml:" "secrets: names the file"
 assert_contains "$CLAIMS_STDERR" "uses secrets.DEPLOY_KEY" "secrets: names the secret someone would have to rotate"
 cp "$REPO_ROOT/.github/workflows/ci.yml" "$sec/.github/workflows/ci.yml"
 
-# TRAFFIC_TOKEN is a read-only counter token: allowed, and still allowed
-# when the claim is otherwise untouched.
-printf '%s\n' '          TRAFFIC: ${{ secrets.TRAFFIC_TOKEN }}' >> "$sec/.github/workflows/ci.yml"
+# Every workflow is read, not only ci.yml: a new file with an unlisted
+# secret fails, and passes once the README's repo-only line lists it.
+printf '%s\n' 'on: push' '          K: ${{ secrets.NEW_KEY }}' > "$sec/.github/workflows/new.yml"
 run_claims --claim secrets --repo-root "$sec"
-assert_exit 0 "$CLAIMS_EXIT" "secrets: the read-only traffic token is allowed"
+assert_exit 1 "$CLAIMS_EXIT" "secrets: a new workflow with an unlisted secret fails the claim"
+assert_contains "$CLAIMS_STDERR" "new.yml:2: uses secrets.NEW_KEY" "secrets: names the new workflow and secret"
+sed -i.bak 's/^Repo-only secrets: /Repo-only secrets: `NEW_KEY` /' "$sec/README.md"
+run_claims --claim secrets --repo-root "$sec"
+assert_exit 0 "$CLAIMS_EXIT" "secrets: listing the secret on the repo-only line passes"
+rm "$sec/.github/workflows/new.yml"
+run_claims --claim secrets --repo-root "$sec"
+assert_exit 1 "$CLAIMS_EXIT" "secrets: a listed secret no workflow uses fails the claim"
+assert_contains "$CLAIMS_STDERR" "lists NEW_KEY as repo-only" "secrets: names the stale entry"
+cp "$REPO_ROOT/README.md" "$sec/README.md"
+
+grep -v '^Repo-only secrets:' "$REPO_ROOT/README.md" > "$sec/README.md"
+run_claims --claim secrets --repo-root "$sec"
+assert_exit 1 "$CLAIMS_EXIT" "secrets: a README without the repo-only line fails the claim"
+cp "$REPO_ROOT/README.md" "$sec/README.md"
+
+# --- The apply step adds no tool and opens no port ---------------------------
+# A copy of the real bin/ with one more command in jobs.sh fails the tools
+# claim, and a listener in jobs.sh fails the ports claim: the claims read the
+# apply step, and its clean run above is a real pass.
+apply="$(new_tmpdir)"
+mkdir -p "$apply/bin" "$apply/templates" "$apply/examples" "$apply/.github/workflows"
+cp "$REPO_ROOT"/bin/* "$apply/bin/"
+printf '%s\n' 'jq -r .jobs "${file}"' >> "$apply/bin/jobs.sh"
+run_claims --claim tools --repo-root "$REPO_ROOT" --bin-dir "$apply/bin" --allowlist "$ALLOWLIST"
+assert_exit 1 "$CLAIMS_EXIT" "apply: a new tool in jobs.sh fails the runtime tools claim"
+assert_contains "$CLAIMS_STDERR" "jq is invoked by bin/" "apply: names the tool jobs.sh would add"
+cp "$REPO_ROOT/bin/jobs.sh" "$apply/bin/jobs.sh"
+run_claims --claim ports --repo-root "$apply"
+assert_exit 0 "$CLAIMS_EXIT" "apply: the real bin/ with jobs.sh opens no port"
+printf '%s\n' 'nc -l 9000' >> "$apply/bin/jobs.sh"
+run_claims --claim ports --repo-root "$apply"
+assert_exit 1 "$CLAIMS_EXIT" "apply: a listener in jobs.sh fails the inbound ports claim"
+assert_contains "$CLAIMS_STDERR" "bin/jobs.sh" "apply: names jobs.sh as the file that listens"
+
+# --- The gate makes no network call ----------------------------------------
+# The gate's only commands are bash builtins: scanned alone against a list
+# of bash and env (its shebang), it passes, so it can reach no network. A
+# gate that calls curl fails.
+gate="$(new_tmpdir)"
+mkdir -p "$gate/bin"
+cp "$REPO_ROOT/bin/job-started-gate.sh" "$gate/bin/"
+printf 'bash  # base\nenv   # base\n' > "$gate/shell-only.txt"
+run_claims --claim tools --repo-root "$REPO_ROOT" --bin-dir "$gate/bin" \
+  --allowlist "$gate/shell-only.txt" --facts "$gate/facts.json"
+assert_exit 0 "$CLAIMS_EXIT" "gate: runs no command but bash, so it makes no network call"
+assert_eq "" "$(json_field "$gate/facts.json" runtime_tools)" "gate: needs no installed tool, curl and gh included"
+printf '%s\n' 'curl -fsS "https://example.com/ping"' >> "$gate/bin/job-started-gate.sh"
+run_claims --claim tools --repo-root "$REPO_ROOT" --bin-dir "$gate/bin" --allowlist "$gate/shell-only.txt"
+assert_exit 1 "$CLAIMS_EXIT" "gate: a gate that calls curl fails the claim"
+assert_contains "$CLAIMS_STDERR" "curl is invoked by bin/" "gate: names the network command"
 
 # --- CodeQL py/clear-text-logging-sensitive-data guard ---------------------
 # CodeQL's clear-text-logging query treats the return value of ANY call

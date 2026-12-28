@@ -32,7 +32,7 @@ job_block() {
   ' "$CI_FILE"
 }
 
-if printf '%s\n' "$job_ids" | grep -qx 'ci'; then
+if grep -qx 'ci' <<<"$job_ids"; then
   pass "workflow: a job named 'ci' exists"
 else
   fail "workflow: a job named 'ci' exists (found [$job_ids])"
@@ -44,7 +44,7 @@ assert_contains "$ci_block" "if: always()" "workflow: the ci gate runs with if: 
 ci_needs="$(printf '%s\n' "$ci_block" | grep -E '^    needs:' || true)"
 for id in $job_ids; do
   if [ "$id" != "ci" ]; then
-    if printf '%s' "$ci_needs" | grep -qE "(^|[^A-Za-z0-9_-])${id}([^A-Za-z0-9_-]|\$)"; then
+    if grep -qE "(^|[^A-Za-z0-9_-])${id}([^A-Za-z0-9_-]|\$)" <<<"$ci_needs"; then
       pass "workflow: the ci gate needs '$id'"
     else
       fail "workflow: the ci gate needs '$id' (not in [$ci_needs])"
@@ -53,10 +53,98 @@ for id in $job_ids; do
 done
 
 for id in $job_ids; do
-  if job_block "$id" | grep -qE '^    timeout-minutes:'; then
+  if grep -qE '^    timeout-minutes:' <<<"$(job_block "$id")"; then
     pass "workflow: job '$id' has a timeout-minutes"
   else
     fail "workflow: job '$id' has a timeout-minutes (none found)"
+  fi
+done
+
+# `make coverage` claims to run the CI coverage gate locally, so its
+# total bar must be the one CI applies on main (no --base locally).
+ci_total="$(grep -o 'coverage-check.py --trace coverage/trace.log --min-total [0-9.]*' "$CI_FILE" | awk '{print $NF}')"
+make_total="$(grep -o 'coverage-check.py --trace coverage/trace.log --min-total [0-9.]*' "$REPO_ROOT/Makefile" | awk '{print $NF}')"
+if [ -n "$ci_total" ] && [ "$make_total" = "$ci_total" ]; then
+  pass "coverage: make coverage uses CI's total bar ($ci_total)"
+else
+  fail "coverage: make coverage uses CI's total bar (ci [$ci_total], Makefile [$make_total])"
+fi
+
+# The coverage job already runs the whole suite on Linux, so no other job
+# may run it on Linux again: a second Linux run costs runner minutes and
+# catches nothing the traced run does not. A job counts as Linux when its
+# block names ubuntu anywhere (runs-on or a matrix entry).
+linux_suite_jobs=""
+for id in $job_ids; do
+  block="$(job_block "$id")"
+  if grep -q 'tests/run.sh' <<<"$block" && grep -q 'ubuntu' <<<"$block"; then
+    linux_suite_jobs="$linux_suite_jobs $id"
+  fi
+done
+assert_eq " coverage" "$linux_suite_jobs" "workflow: only the coverage job runs the suite on Linux"
+
+if grep -qE '^    if:' <<<"$(job_block coverage)"; then
+  fail "workflow: the coverage job runs on every event (it has a job-level if:)"
+else
+  pass "workflow: the coverage job runs on every event"
+fi
+
+# repo-checks.yml runs every repository check on each pull request, with no
+# path filter, in one job named `repo-checks`. Each tool is one step named
+# exactly after it, every step runs after an earlier failure, the token only
+# reads, and no tool runs a second time in another workflow.
+RC_FILE="$REPO_ROOT/.github/workflows/repo-checks.yml"
+require_script "$RC_FILE"
+rc_text="$(cat "$RC_FILE")"
+assert_contains "$rc_text" "  repo-checks:" "repo-checks: the job is named repo-checks"
+if grep -qE '^    (paths|paths-ignore):|^      (paths|paths-ignore):' "$RC_FILE"; then
+  fail "repo-checks: no path filter"
+else
+  pass "repo-checks: no path filter"
+fi
+assert_contains "$rc_text" "  pull_request:" "repo-checks: runs on pull_request"
+assert_contains "$rc_text" "      contents: read" "repo-checks: the job token only reads"
+if grep -q 'secrets\.' "$RC_FILE"; then
+  fail "repo-checks: no secret"
+else
+  pass "repo-checks: no secret"
+fi
+for step in zizmor actionlint spillproof osv-scanner lychee lychee-outside jscpd shellcheck; do
+  block="$(awk -v n="      - name: $step" '$0 == n { on = 1; print; next } on && /^      - / { on = 0 } on { print }' "$RC_FILE")"
+  if [ -z "$block" ]; then
+    fail "repo-checks: a step named exactly '$step'"
+    continue
+  fi
+  pass "repo-checks: a step named exactly '$step'"
+  assert_contains "$block" "if: \${{ !cancelled() }}" "repo-checks: '$step' runs after an earlier failure"
+  case "$step" in
+    lychee-outside | jscpd) assert_contains "$block" "continue-on-error: true" "repo-checks: '$step' only warns" ;;
+    *)
+      if grep -q 'continue-on-error' <<<"$block"; then
+        fail "repo-checks: '$step' blocks"
+      else
+        pass "repo-checks: '$step' blocks"
+      fi
+      ;;
+  esac
+done
+assert_contains "$rc_text" "oficiallyAkshay/spillproof@ab70fbb6ce53da212970f7d22e8e0d5318c9770c # v0.3.3" "repo-checks: Spillproof is pinned to v0.3.3"
+unpinned="$(grep -E '^[[:space:]]+- uses: |^[[:space:]]+uses: ' "$RC_FILE" | grep -vE '@[0-9a-f]{40} # v' || true)"
+assert_eq "" "$unpinned" "repo-checks: every action is pinned to a full commit id with its version"
+
+# No tool runs twice on a pull request: the four that moved are gone from
+# ci.yml, and no other workflow runs any of the seven.
+for tool in actionlint spillproof; do
+  hits="$(grep -vE '^[[:space:]]*#' "$CI_FILE" | grep -ci "$tool" || true)"
+  assert_eq "0" "$hits" "workflow: ci.yml no longer runs $tool"
+done
+assert_contains "$(grep 'SKIP:' "$CI_FILE")" "shellcheck,zizmor" "workflow: ci.yml's hooks skip the shellcheck and zizmor repo-checks runs"
+for other in "$REPO_ROOT"/.github/workflows/*.yml; do
+  case "$other" in */repo-checks.yml | */ci.yml) continue ;; esac
+  if grep -vE '^[[:space:]]*#' "$other" | grep -qiE 'spillproof|actionlint|zizmor|osv-scanner|lychee|jscpd|shellcheck'; then
+    fail "workflow: $(basename "$other") runs a repo-checks tool"
+  else
+    pass "workflow: $(basename "$other") runs no repo-checks tool"
   fi
 done
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/status.test.sh — bin/status.sh: launchd loaded/not-loaded, the
-# GitHub-side status (via a gh stub), the deploy-log tail, and the last
-# refusal line pulled from the newest _diag/Runner_*.log fixture.
+# GitHub-side status (via a gh stub), the deploy-log tail, the markers,
+# and no claim about gate refusals (those reach only the job log).
 #
 # No associative arrays, no `set -u` (see tests/lib.sh — bash 3.2 on
 # macOS). Every scenario gets its own --runner-dir under a fresh tmpdir.
@@ -131,6 +131,63 @@ esac
 run_status -- --runner-dir "$runner_dir_with_reg"
 assert_contains "$STATUS_STDOUT" "picked-up-from-dot-runner: online (busy=false)" "GitHub repo read from .runner: uses the parsed slug"
 
+# --- GitHub: an empty runner list means this runner was dropped ---
+# GitHub removes a runner that is offline for 14 days; .runner stays here.
+dropped_dir="$(new_tmpdir)/runner"
+mkdir -p "$dropped_dir"
+printf '{\n  "agentName": "dropped-mac",\n  "gitHubUrl": "https://github.com/owner/repo"\n}\n' > "$dropped_dir/.runner"
+stub_bin gh '
+case "$1" in
+  auth) exit 0 ;;
+  api) exit 0 ;;
+  *) exit 1 ;;
+esac
+'
+run_status -- --runner-dir "$dropped_dir"
+assert_contains "$STATUS_STDOUT" "runner dropped-mac is not registered with GitHub for owner/repo" "empty runner list: names the runner and says it is not registered"
+assert_contains "$STATUS_STDOUT" "fix: rm $dropped_dir/.runner, then run pierless install --repo owner/repo again" "empty runner list: gives the fix"
+assert_contains "$STATUS_STDOUT" "== hooks ==" "empty runner list: still prints every section"
+if [ "$STATUS_EXIT" -eq 0 ]; then
+  fail "empty runner list: exits non-zero (got 0)"
+else
+  pass "empty runner list: exits non-zero"
+fi
+
+# --- GitHub: a list that names another runner only, and no .runner here ---
+stub_bin gh '
+case "$1" in
+  auth) exit 0 ;;
+  api) echo "other-pierless-mac-2: online (busy=false)"; exit 0 ;;
+  *) exit 1 ;;
+esac
+'
+run_status -- --repo owner/repo --runner-dir "$(new_tmpdir)/runner"
+assert_contains "$STATUS_STDOUT" "is not registered with GitHub for owner/repo" "other runner only: this runner is not registered"
+assert_contains "$STATUS_STDOUT" "fix: run pierless install --repo owner/repo" "other runner only, no .runner: the fix is a plain install"
+
+# --- GitHub: the list names this runner -> exit 0 ---
+stub_bin gh '
+case "$1" in
+  auth) exit 0 ;;
+  api) echo "dropped-mac-2: offline (busy=false)"; echo "dropped-mac: online (busy=false)"; exit 0 ;;
+  *) exit 1 ;;
+esac
+'
+run_status -- --runner-dir "$dropped_dir"
+assert_not_contains "$STATUS_STDOUT" "not registered" "listed runner: no not-registered line"
+assert_exit 0 "$STATUS_EXIT" "listed runner: exits 0"
+
+# --- GitHub: the list cannot be read -> says so, no verdict ---
+stub_bin gh '
+case "$1" in
+  auth) exit 0 ;;
+  *) exit 1 ;;
+esac
+'
+run_status -- --runner-dir "$dropped_dir"
+assert_contains "$STATUS_STDOUT" "could not read runner status from GitHub for owner/repo" "unreadable list: says so"
+assert_exit 0 "$STATUS_EXIT" "unreadable list: no verdict, exits 0"
+
 # --- deploy log: tail of PIERLESS_LOG ---
 log_file="$(new_tmpdir)/runner.log"
 printf 'line one\nline two\nline three\nline four\n' > "$log_file"
@@ -141,36 +198,56 @@ assert_contains "$STATUS_STDOUT" "line four" "deploy log: tail includes line fou
 assert_not_contains "$STATUS_STDOUT" "line one" "deploy log: tail -n3 excludes line one"
 
 # --- deploy log: missing file says so ---
-run_status -- --runner-dir "$(new_tmpdir)/runner"
+run_status HOME="$(new_tmpdir)" -- --runner-dir "$(new_tmpdir)/runner"
 assert_contains "$STATUS_STDOUT" "no log at" "deploy log missing: says so"
 
-# --- last refusal: newest Runner_*.log's last refusal line ---
+# --- deploy log: PIERLESS_LOG unset reads $HOME/.pierless/deploy.log, not runner.log ---
+home_dir="$(new_tmpdir)"
+mkdir -p "$home_dir/.pierless" "$home_dir/runner"
+printf 'PULLED 2 commit(s)\n' > "$home_dir/.pierless/deploy.log"
+printf 'runner output only\n' > "$home_dir/runner/runner.log"
+run_status HOME="$home_dir" -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "PULLED 2 commit(s)" "deploy log default: reads HOME/.pierless/deploy.log"
+assert_not_contains "$STATUS_STDOUT" "runner output only" "deploy log default: does not read runner.log"
+run_status HOME="$home_dir" PIERLESS_LOG="$log_file" -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "line four" "deploy log: PIERLESS_LOG overrides the default"
+assert_not_contains "$STATUS_STDOUT" "PULLED 2 commit(s)" "deploy log: override hides the default log"
+
+# --- last-failed marker: present, then absent ---
+state_dir="$(new_tmpdir)"
+printf 'failed-run-marker-42\n' > "$state_dir/last-failed"
+run_status HOME="$home_dir" PIERLESS_STATE_DIR="$state_dir" -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "failed-run-marker-42" "last failed: prints the marker content"
+run_status HOME="$home_dir" PIERLESS_STATE_DIR="$(new_tmpdir)" -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "== last failed ==" "last failed absent: heading shown"
+assert_contains "$STATUS_STDOUT" "none" "last failed absent: says none"
+assert_exit 0 "$STATUS_EXIT" "fresh install: status exits 0 with no log, marker or sha file"
+
+# --- hooks: last-hooked-sha versus HEAD (match, differ, missing) ---
+git_repo="$(new_tmpdir)/checkout"
+git init -q "$git_repo"
+git -C "$git_repo" -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m one
+head_sha="$(git -C "$git_repo" rev-parse HEAD)"
+sha_state="$(new_tmpdir)"
+printf '%s\n' "$head_sha" > "$sha_state/last-hooked-sha"
+run_status HOME="$home_dir" PIERLESS_STATE_DIR="$sha_state" PIERLESS_REPO="$git_repo" -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "hooks: match" "hooks: marker equal to HEAD says match"
+printf 'deadbeef\n' > "$sha_state/last-hooked-sha"
+run_status HOME="$home_dir" PIERLESS_STATE_DIR="$sha_state" PIERLESS_REPO="$git_repo" -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "hooks: differ" "hooks: marker not equal to HEAD says differ"
+run_status HOME="$home_dir" PIERLESS_STATE_DIR="$(new_tmpdir)" PIERLESS_REPO="$git_repo" -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "no last-hooked-sha marker" "hooks: no marker says missing"
+run_status HOME="$home_dir" PIERLESS_STATE_DIR="$sha_state" PIERLESS_REPO= -- --runner-dir "$home_dir/runner"
+assert_contains "$STATUS_STDOUT" "HEAD unknown" "hooks: marker present but no PIERLESS_REPO says HEAD unknown"
+
+# --- no refusal section: the runner writes the gate's refusal line to the
+# job log on GitHub, never to a _diag log, so status claims nothing about it ---
 diag_runner_dir="$(new_tmpdir)/runner"
 mkdir -p "$diag_runner_dir/_diag"
-printf 'some noise\npierless gate: refused — old reason (workflow_ref=x)\n' > "$diag_runner_dir/_diag/Runner_20250101-000000-utc.log"
-sleep 1
-printf 'pierless gate: allowed x\npierless gate: refused — newest reason (workflow_ref=y)\n' > "$diag_runner_dir/_diag/Runner_20250102-000000-utc.log"
+printf 'pierless gate: refused — planted reason (workflow_ref=y)\n' > "$diag_runner_dir/_diag/Runner_20250102-000000-utc.log"
 run_status -- --runner-dir "$diag_runner_dir"
-assert_contains "$STATUS_STDOUT" "newest reason" "last refusal: reads the newest Runner_*.log"
-assert_not_contains "$STATUS_STDOUT" "old reason" "last refusal: does not read the older Runner_*.log"
-
-# --- last refusal: diag dir exists, no refusal lines in the newest log ---
-clean_diag_dir="$(new_tmpdir)/runner"
-mkdir -p "$clean_diag_dir/_diag"
-printf 'pierless gate: allowed x\n' > "$clean_diag_dir/_diag/Runner_20250101-000000-utc.log"
-run_status -- --runner-dir "$clean_diag_dir"
-assert_contains "$STATUS_STDOUT" "no refusal lines in" "last refusal: no matching lines says so"
-
-# --- last refusal: diag dir exists but has no Runner_*.log files at all ---
-no_logs_diag_dir="$(new_tmpdir)/runner"
-mkdir -p "$no_logs_diag_dir/_diag"
-run_status -- --runner-dir "$no_logs_diag_dir"
-assert_contains "$STATUS_STDOUT" "no Runner_*.log files in" "last refusal: no matching log files says so"
-
-# --- last refusal: no diag dir at all ---
-no_diag_dir="$(new_tmpdir)/runner"
-run_status -- --runner-dir "$no_diag_dir"
-assert_contains "$STATUS_STDOUT" "no diag dir at" "last refusal: missing _diag dir says so"
+assert_not_contains "$STATUS_STDOUT" "last refusal" "no refusal section: no last refusal heading"
+assert_not_contains "$STATUS_STDOUT" "planted reason" "no refusal section: never reads a _diag log"
 
 # --- --help ---
 out="$(mktemp)"

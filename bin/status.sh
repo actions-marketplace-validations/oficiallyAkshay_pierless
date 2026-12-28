@@ -3,15 +3,35 @@
 #
 # Prints: launchd state and pid, GitHub-side runner status (when --repo is
 # given or the runner dir's own registration is readable), the tail of the
-# deploy log, and the last refusal line from the newest diag log, if any.
+# deploy log (default $HOME/.pierless/deploy.log, as deploy.sh), the
+# last-failed marker, and whether hooks finished for HEAD. It shows no gate
+# refusals: the runner writes the gate's output only to the job's log on
+# GitHub (the "Set up runner" step), never to a _diag log on this Mac. The
+# same at actions/runner v2.337.0 and v2.338.2:
+#   https://github.com/actions/runner/blob/v2.337.0/src/Runner.Worker/Handlers/OutputManager.cs
+#   https://github.com/actions/runner/blob/v2.338.2/src/Runner.Worker/Handlers/OutputManager.cs
+#     every hook stdout and stderr line: "_executionContext.Output(line);"
+#   src/Runner.Worker/ExecutionContext.cs Write(): "_logger.Write(msg);" and
+#     "_jobServerQueue.QueueWebConsoleLine(_record.Id, msg, totalLines);",
+#     with no Trace call, so not even Worker_*.log gets the line
+#   src/Runner.Listener/JobDispatcher.cs: worker output reaches Runner_*.log
+#     only "if (!TaskResultUtil.IsValidReturnCode(returnCode))", a crash.
+#
+# GitHub removes a runner that is offline for 14 days, while the
+# installer trusts <runner-dir>/.runner. When GitHub's list does not name
+# this runner (agentName in .runner, else the installer's default name),
+# status says so, gives the fix and exits 1 after printing every section.
 #
 # Usage: status.sh [--repo <owner/name>] [--runner-dir <path>]
 
 set -euo pipefail
 
-LABEL="pierless.runner"
+# shellcheck source=bin/defaults.sh
+. "$(dirname "${BASH_SOURCE[0]}")/defaults.sh"
+
+LABEL="${PIERLESS_RUNNER_LABEL}"
 REPO_SLUG=""
-RUNNER_DIR="${HOME:-$PWD}/.pierless/runner"
+RUNNER_DIR="${PIERLESS_DEFAULT_DIR}/runner"
 
 usage() {
   cat <<'USAGE'
@@ -36,12 +56,31 @@ else
 fi
 
 echo "== GitHub =="
+STATUS_EXIT=0
 if [ -z "${REPO_SLUG}" ] && [ -f "${RUNNER_DIR}/.runner" ]; then
   REPO_SLUG="$(sed -n 's#.*"gitHubUrl": *"https://github.com/\([^"]*\)".*#\1#p' "${RUNNER_DIR}/.runner" 2>/dev/null || true)"
 fi
 if [ -n "${REPO_SLUG}" ]; then
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    gh api "repos/${REPO_SLUG}/actions/runners" --jq '.runners[] | "\(.name): \(.status) (busy=\(.busy))"' 2>/dev/null || echo "could not read runner status from GitHub for ${REPO_SLUG}"
+    if RUNNERS="$(gh api "repos/${REPO_SLUG}/actions/runners" --jq '.runners[] | "\(.name): \(.status) (busy=\(.busy))"' 2>/dev/null)"; then
+      [ -n "${RUNNERS}" ] && printf '%s\n' "${RUNNERS}"
+      RUNNER_NAME=""
+      if [ -f "${RUNNER_DIR}/.runner" ]; then
+        RUNNER_NAME="$(sed -n 's#.*"agentName": *"\([^"]*\)".*#\1#p' "${RUNNER_DIR}/.runner" 2>/dev/null | head -n1 || true)"
+      fi
+      RUNNER_NAME="${RUNNER_NAME:-pierless-$(hostname -s 2>/dev/null || echo mac)}"
+      if ! printf '%s\n' "${RUNNERS}" | sed 's/: [^:]*$//' | grep -qxF "${RUNNER_NAME}"; then
+        echo "runner ${RUNNER_NAME} is not registered with GitHub for ${REPO_SLUG} (GitHub removes a runner that is offline for 14 days)"
+        if [ -f "${RUNNER_DIR}/.runner" ]; then
+          echo "fix: rm ${RUNNER_DIR}/.runner, then run pierless install --repo ${REPO_SLUG} again"
+        else
+          echo "fix: run pierless install --repo ${REPO_SLUG}"
+        fi
+        STATUS_EXIT=1
+      fi
+    else
+      echo "could not read runner status from GitHub for ${REPO_SLUG}"
+    fi
   else
     echo "gh not authenticated — skipping GitHub-side status"
   fi
@@ -50,33 +89,40 @@ else
 fi
 
 echo "== deploy log =="
-LOG_PATH="${PIERLESS_LOG:-${RUNNER_DIR}/runner.log}"
+LOG_PATH="${PIERLESS_LOG:-${PIERLESS_DEFAULT_DIR}/deploy.log}"
 if [ -f "${LOG_PATH}" ]; then
   tail -n 3 "${LOG_PATH}"
 else
   echo "no log at ${LOG_PATH}"
 fi
 
-echo "== last refusal =="
-DIAG_DIR="${RUNNER_DIR}/_diag"
-if [ -d "${DIAG_DIR}" ]; then
-  # A bash glob, not find | xargs: GNU xargs (the default on Linux) still
-  # runs its command once on empty input unless told not to (BSD xargs on
-  # macOS does not), which listed the current directory instead of
-  # reporting no matches when _diag had no Runner_*.log files at all. The
-  # Runner_*.log names are zero-padded UTC timestamps, so the lexically
-  # last glob match (bash always expands a glob in sorted order) is the
-  # newest one; an unmatched glob is skipped by the -f check below rather
-  # than treated as a literal filename.
-  NEWEST_DIAG=""
-  for _diag_candidate in "${DIAG_DIR}"/Runner_*.log; do
-    [ -f "${_diag_candidate}" ] && NEWEST_DIAG="${_diag_candidate}"
-  done
-  if [ -n "${NEWEST_DIAG}" ]; then
-    grep 'pierless gate: refused' "${NEWEST_DIAG}" | tail -n 1 || echo "no refusal lines in ${NEWEST_DIAG}"
-  else
-    echo "no Runner_*.log files in ${DIAG_DIR}"
-  fi
+# Same state folder and marker names as bin/deploy.sh and action.yml.
+STATE_DIR="${PIERLESS_STATE_DIR:-${PIERLESS_DEFAULT_DIR}}"
+
+echo "== last failed =="
+if [ -s "${STATE_DIR}/last-failed" ]; then
+  cat "${STATE_DIR}/last-failed"
 else
-  echo "no diag dir at ${DIAG_DIR}"
+  echo "none"
 fi
+
+echo "== hooks =="
+HOOKED_SHA=""
+if [ -f "${STATE_DIR}/last-hooked-sha" ]; then
+  HOOKED_SHA="$(tr -d '[:space:]' < "${STATE_DIR}/last-hooked-sha" 2>/dev/null || true)"
+fi
+HEAD_SHA=""
+if [ -n "${PIERLESS_REPO:-}" ]; then
+  HEAD_SHA="$(git -C "${PIERLESS_REPO}" rev-parse HEAD 2>/dev/null || true)"
+fi
+if [ -z "${HOOKED_SHA}" ]; then
+  echo "hooks: no last-hooked-sha marker at ${STATE_DIR}/last-hooked-sha"
+elif [ -z "${HEAD_SHA}" ]; then
+  echo "hooks: last hooked ${HOOKED_SHA}, HEAD unknown (set PIERLESS_REPO)"
+elif [ "${HOOKED_SHA}" = "${HEAD_SHA}" ]; then
+  echo "hooks: match, finished for HEAD ${HEAD_SHA}"
+else
+  echo "hooks: differ, last hooked ${HOOKED_SHA} but HEAD is ${HEAD_SHA}"
+fi
+
+exit "${STATUS_EXIT}"
